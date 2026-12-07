@@ -144,6 +144,35 @@ def render_question_form(pid: str, stage: int, questions: list):
     return answers, (len(missing) == 0), missing
 
 
+def render_submit_controls(pid: str, stage: int, questions: list,
+                           answers: dict, all_answered: bool, missing: list,
+                           submit_label: str) -> None:
+    """保存草稿 + 提交按钮 + 未完成提示（计时阶段与学习阶段共用）。"""
+    col1, col2 = st.columns([1, 3])
+    with col1:
+        if st.button("保存草稿", use_container_width=True):
+            exp.save_draft(pid, stage, answers)
+            st.success("草稿已保存。")
+    with col2:
+        if st.button(
+            submit_label,
+            type="primary",
+            disabled=not all_answered,
+            use_container_width=True,
+        ):
+            ok = exp.submit_stage(
+                pid, stage, answers, questions,
+                exp.time_limit_for_stage(stage),
+            )
+            if ok:
+                st.rerun()
+            else:
+                st.error("提交失败，请刷新页面。")
+
+    if missing:
+        st.warning(f"还有 {len(missing)} 题未完成。")
+
+
 def timed_stage_page(pid: str, stage: int, section_title: str) -> None:
     """计时阶段（前测/学习/后测）通用流程。"""
     questions = exp.questions_for_stage(stage)
@@ -172,28 +201,8 @@ def timed_stage_page(pid: str, stage: int, section_title: str) -> None:
 
     answers, all_answered, missing = render_question_form(pid, stage, questions)
 
-    col1, col2 = st.columns([1, 3])
-    with col1:
-        if st.button("保存草稿", use_container_width=True):
-            exp.save_draft(pid, stage, answers)
-            st.success("草稿已保存。")
-    with col2:
-        submit_disabled = not all_answered
-        if st.button(
-            "提交本阶段作答",
-            type="primary",
-            disabled=submit_disabled,
-            use_container_width=True,
-        ):
-            ok = exp.submit_stage(pid, stage, answers, questions, limit)
-            if ok:
-                st.session_state.pop(f"draft_{pid}_{stage}", None)
-                st.rerun()
-            else:
-                st.error("提交失败，请刷新页面。")
-
-    if missing:
-        st.warning(f"还有 {len(missing)} 题未完成。")
+    render_submit_controls(pid, stage, questions, answers,
+                           all_answered, missing, "提交本阶段作答")
 
 
 # ---------------------------------------------------------------- 退出处理
@@ -304,26 +313,8 @@ if pid:
         st.markdown("### 学习任务题目")
         answers, all_answered, missing = render_question_form(pid, stage, questions)
 
-        col1, col2 = st.columns([1, 3])
-        with col1:
-            if st.button("保存草稿", use_container_width=True):
-                exp.save_draft(pid, stage, answers)
-                st.success("草稿已保存。")
-        with col2:
-            if st.button(
-                "提交学习任务",
-                type="primary",
-                disabled=not all_answered,
-                use_container_width=True,
-            ):
-                ok = exp.submit_stage(pid, stage, answers, questions, limit)
-                if ok:
-                    st.rerun()
-                else:
-                    st.error("提交失败，请刷新页面。")
-
-        if missing:
-            st.warning(f"还有 {len(missing)} 题未完成。")
+        render_submit_controls(pid, stage, questions, answers,
+                               all_answered, missing, "提交学习任务")
 
         # ---- AI 学习助手（仅 B/C 组，仅学习阶段）----
         if group in ("B", "C"):

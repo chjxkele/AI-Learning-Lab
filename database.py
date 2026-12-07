@@ -11,6 +11,7 @@ import os
 import sqlite3
 import secrets
 import hashlib
+import json
 from pathlib import Path
 from datetime import datetime, timezone
 from contextlib import contextmanager
@@ -103,10 +104,22 @@ def init_db() -> None:
             conn.execute("ALTER TABLE participants ADD COLUMN basic_info_json TEXT")
 
 
+def _next_free_slot(conn):
+    """返回下一个未分配的实验组槽位（无则返回 None）。"""
+    return conn.execute(
+        """
+        SELECT position, group_name
+        FROM assignments
+        WHERE used = 0
+        ORDER BY position LIMIT 1
+        """
+    ).fetchone()
+
+
 def create_participant():
     """创建参与者，分配实验组（随机区组），返回 (id, token, group)。
 
-    区组随机化：每次生成一组 [A, B, C]（每组 3 人或 6 人）并随机打乱顺序，
+    区组随机化：每次生成一组 [A, B, C]（固定区组大小 3）并随机打乱顺序，
     按顺序分配给新参与者。分配后分组不可更改。
     """
     conn = connect()
@@ -114,17 +127,10 @@ def create_participant():
     try:
         conn.execute("BEGIN IMMEDIATE")
 
-        slot = conn.execute(
-            """
-            SELECT position, group_name
-            FROM assignments
-            WHERE used = 0
-            ORDER BY position LIMIT 1
-            """
-        ).fetchone()
+        slot = _next_free_slot(conn)
 
         if slot is None:
-            groups = ["A", "B", "C"] * secrets.choice([1, 2])
+            groups = ["A", "B", "C"]
             secrets.SystemRandom().shuffle(groups)
 
             conn.executemany(
@@ -132,14 +138,7 @@ def create_participant():
                 [(g,) for g in groups],
             )
 
-            slot = conn.execute(
-                """
-                SELECT position, group_name
-                FROM assignments
-                WHERE used = 0
-                ORDER BY position LIMIT 1
-                """
-            ).fetchone()
+            slot = _next_free_slot(conn)
 
         participant_id = "P-" + secrets.token_hex(6).upper()
         token = secrets.token_urlsafe(24)
@@ -211,8 +210,6 @@ def get_participant(participant_id: str):
 
 def save_basic_info(participant_id: str, info: dict) -> bool:
     """保存基础信息，并将阶段从 0（基础信息）推进到 1（前测）。"""
-    import json
-
     with get_conn() as conn:
         result = conn.execute(
             """

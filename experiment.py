@@ -12,6 +12,7 @@
 """
 
 import json
+from functools import lru_cache
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
@@ -52,6 +53,7 @@ def utc_now() -> datetime:
 
 # ---------------------------------------------------------------- 题目加载
 
+@lru_cache(maxsize=1)
 def load_questions() -> dict:
     with open(QUESTION_PATH, encoding="utf-8") as f:
         return json.load(f)
@@ -352,7 +354,7 @@ def score_question(question: dict, answer) -> float:
         keywords = question.get("answer")
         if isinstance(keywords, str):
             keywords = [keywords]
-        keywords = [k for k in keywords if k]
+        keywords = [str(k) for k in (keywords or []) if k]
         text = _norm(answer).lower()
         if not text:
             return 0.0
@@ -372,29 +374,56 @@ def calculate_score(questions: list, answers: dict) -> float:
 
 # ---------------------------------------------------------------- 提交 / 超时
 
+def _open_stage_record(conn, participant_id: str, stage: int):
+    """返回阶段未提交的记录；参与者不存在、阶段不符或已提交时返回 None。"""
+    participant = conn.execute(
+        "SELECT stage FROM participants WHERE id = ?",
+        (participant_id,),
+    ).fetchone()
+
+    if not participant or participant["stage"] != stage:
+        return None
+
+    record = conn.execute(
+        """
+        SELECT * FROM stage_records
+        WHERE participant_id = ? AND stage = ?
+        """,
+        (participant_id, stage),
+    ).fetchone()
+
+    if not record or record["submitted_at"]:
+        return None
+
+    return record
+
+
+def _finalize_and_advance(conn, participant_id: str, stage: int,
+                          event_type: str, update_time: str | None = None) -> None:
+    """提交/超时共用的收尾：推进阶段、清除草稿、记录事件。"""
+    conn.execute(
+        """
+        UPDATE participants
+        SET stage = stage + 1, update_time = ?
+        WHERE id = ? AND stage = ?
+        """,
+        (update_time or utc_now().isoformat(), participant_id, stage),
+    )
+    conn.execute(
+        "DELETE FROM drafts WHERE participant_id = ? AND stage = ?",
+        (participant_id, stage),
+    )
+    _record_event(conn, participant_id, stage, event_type)
+
+
 def submit_stage(participant_id: str, stage: int, answers: dict,
                  questions: list, time_limit: float | None = None) -> bool:
     """提交阶段作答。服务端评分并保存原始作答，防止重复提交。"""
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
 
-        participant = conn.execute(
-            "SELECT stage FROM participants WHERE id = ?",
-            (participant_id,),
-        ).fetchone()
-
-        if not participant or participant["stage"] != stage:
-            return False
-
-        record = conn.execute(
-            """
-            SELECT * FROM stage_records
-            WHERE participant_id = ? AND stage = ?
-            """,
-            (participant_id, stage),
-        ).fetchone()
-
-        if not record or record["submitted_at"]:
+        record = _open_stage_record(conn, participant_id, stage)
+        if record is None:
             return False
 
         started = _parse_dt(record["started_at"])
@@ -431,21 +460,8 @@ def submit_stage(participant_id: str, stage: int, answers: dict,
             ),
         )
 
-        conn.execute(
-            """
-            UPDATE participants
-            SET stage = stage + 1, update_time = ?
-            WHERE id = ? AND stage = ?
-            """,
-            (submitted.isoformat(), participant_id, stage),
-        )
-
-        conn.execute(
-            "DELETE FROM drafts WHERE participant_id = ? AND stage = ?",
-            (participant_id, stage),
-        )
-
-        _record_event(conn, participant_id, stage, "submit")
+        _finalize_and_advance(conn, participant_id, stage, "submit",
+                              submitted.isoformat())
 
         return True
 
@@ -456,23 +472,8 @@ def finalize_timeout(participant_id: str, stage: int,
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
 
-        participant = conn.execute(
-            "SELECT stage FROM participants WHERE id = ?",
-            (participant_id,),
-        ).fetchone()
-
-        if not participant or participant["stage"] != stage:
-            return False
-
-        record = conn.execute(
-            """
-            SELECT * FROM stage_records
-            WHERE participant_id = ? AND stage = ?
-            """,
-            (participant_id, stage),
-        ).fetchone()
-
-        if not record or record["submitted_at"]:
+        record = _open_stage_record(conn, participant_id, stage)
+        if record is None:
             return False
 
         draft_row = conn.execute(
@@ -513,21 +514,7 @@ def finalize_timeout(participant_id: str, stage: int,
             ),
         )
 
-        conn.execute(
-            """
-            UPDATE participants
-            SET stage = stage + 1, update_time = ?
-            WHERE id = ? AND stage = ?
-            """,
-            (utc_now().isoformat(), participant_id, stage),
-        )
-
-        conn.execute(
-            "DELETE FROM drafts WHERE participant_id = ? AND stage = ?",
-            (participant_id, stage),
-        )
-
-        _record_event(conn, participant_id, stage, "timeout")
+        _finalize_and_advance(conn, participant_id, stage, "timeout")
 
         return True
 

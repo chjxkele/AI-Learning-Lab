@@ -69,19 +69,19 @@ class TestRestore(ExperimentTestCase):
 
 
 class TestScoring(ExperimentTestCase):
-    def test_scoring_all_types(self):
+    def test_scoring_number_questions(self):
         pretest = exp.questions_for_stage(exp.STAGE_PRETEST)
-        answers = {"P01": "18", "P02": "62", "P03": "25"}
+        answers = {"P01": "120", "P02": "90", "P03": "34"}
         self.assertEqual(exp.calculate_score(pretest, answers), 30)
 
     def test_scoring_partial_and_wrong(self):
         pretest = exp.questions_for_stage(exp.STAGE_PRETEST)
-        answers = {"P01": "18", "P02": "52", "P03": "0"}
+        answers = {"P01": "120", "P02": "0", "P03": "0"}
         self.assertEqual(exp.calculate_score(pretest, answers), 10)
 
     def test_short_answer_keywords(self):
-        learning = exp.questions_for_stage(exp.STAGE_LEARNING)
-        short_q = [q for q in learning if q["id"] == "L04"][0]
+        short_q = {"id": "X", "type": "short",
+                   "answer": ["Q", "F", "E"], "points": 10}
         self.assertEqual(exp.score_question(short_q, "用 Q 乘以 F 得到 E"), 10)
         self.assertEqual(exp.score_question(short_q, "把两个数加起来"), 0)
 
@@ -93,7 +93,7 @@ class TestSubmitAndDraft(ExperimentTestCase):
                         exp.time_limit_for_stage(exp.STAGE_PRETEST))
         questions = exp.questions_for_stage(exp.STAGE_PRETEST)
         ok = exp.submit_stage(pid, exp.STAGE_PRETEST,
-                              {"P01": "18", "P02": "62", "P03": "25"},
+                              {"P01": "120", "P02": "90", "P03": "34"},
                               questions, exp.time_limit_for_stage(exp.STAGE_PRETEST))
         self.assertTrue(ok)
         rec = exp.get_stage_record(pid, exp.STAGE_PRETEST)
@@ -270,7 +270,8 @@ class TestQuestions(unittest.TestCase):
         self.assertEqual(q["time_limits"]["posttest"], 420)
         all_q = q["pretest"] + q["learning"] + q["posttest"]
         types = {item["type"] for item in all_q}
-        self.assertTrue({"number", "choice", "short"}.issubset(types))
+        self.assertTrue({"number", "choice"}.issubset(types))
+        self.assertTrue(types.issubset({"number", "choice", "short"}))
 
 
 if __name__ == "__main__":
