@@ -1,6 +1,7 @@
 
 import streamlit as st
 from ai_service import get_ai_reply, MAX_TURNS
+import experiment as exp
 
 st.set_page_config(
     page_title="AI教学模式测试",
@@ -9,22 +10,12 @@ st.set_page_config(
 )
 
 st.title("AI Learning Lab")
-st.caption("V0.4 | DeepSeek 教学模式调试工具")
+st.caption("V0.5 | DeepSeek 教学模式调试工具")
 
 st.warning("仅用于开发测试，不读写实验数据库。")
 
-# 临时测试材料
-MATERIAL = """
-定义一种新运算：
-
-a ★ b = 2a + 3b
-
-例如：
-2 ★ 3 = 2×2 + 3×3 = 13
-
-练习：
-计算 4 ★ 5。
-"""
+# 使用真实学习材料（仅学习阶段规则，不含后测题库与标准答案）
+MATERIAL = exp.get_material()
 
 group = st.sidebar.radio(
     "选择测试分组",

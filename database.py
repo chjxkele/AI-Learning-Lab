@@ -16,6 +16,8 @@ from pathlib import Path
 from datetime import datetime, timezone
 from contextlib import contextmanager
 
+from config import EXPERIMENT_VERSION
+
 # 开发数据库，与未来的正式实验数据隔离
 DATA_DIR = Path(__file__).parent / "data"
 DATA_DIR.mkdir(exist_ok=True)
@@ -71,6 +73,21 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def question_version() -> str:
+    """读取题库版本号（questions.json 的 version 字段）。读取失败返回空串。"""
+    try:
+        qpath = Path(__file__).parent / "questions.json"
+        with open(qpath, encoding="utf-8") as f:
+            return str(json.load(f).get("version", ""))
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def model_name() -> str:
+    """当前配置的 DeepSeek 模型名（仅记录，不修改 .env）。"""
+    return os.getenv("DEEPSEEK_MODEL") or "deepseek-chat"
+
+
 def _column_exists(conn, table: str, column: str) -> bool:
     rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
     return any(r["name"] == column for r in rows)
@@ -102,6 +119,12 @@ def init_db() -> None:
             conn.execute("ALTER TABLE participants ADD COLUMN consented_at TEXT")
         if not _column_exists(conn, "participants", "basic_info_json"):
             conn.execute("ALTER TABLE participants ADD COLUMN basic_info_json TEXT")
+        if not _column_exists(conn, "participants", "experiment_version"):
+            conn.execute("ALTER TABLE participants ADD COLUMN experiment_version TEXT")
+        if not _column_exists(conn, "participants", "question_version"):
+            conn.execute("ALTER TABLE participants ADD COLUMN question_version TEXT")
+        if not _column_exists(conn, "participants", "model"):
+            conn.execute("ALTER TABLE participants ADD COLUMN model TEXT")
 
 
 def _next_free_slot(conn):
@@ -148,8 +171,9 @@ def create_participant():
             """
             INSERT INTO participants
             (id, token_hash, group_name, stage,
-             start_time, update_time, consented_at)
-            VALUES (?, ?, ?, 0, ?, ?, ?)
+             start_time, update_time, consented_at,
+             experiment_version, question_version, model)
+            VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
             """,
             (
                 participant_id,
@@ -158,6 +182,9 @@ def create_participant():
                 now(),
                 now(),
                 now(),
+                EXPERIMENT_VERSION,
+                question_version(),
+                model_name(),
             ),
         )
 
@@ -199,7 +226,8 @@ def get_participant(participant_id: str):
         row = conn.execute(
             """
             SELECT id, group_name, stage, start_time,
-                   consented_at, basic_info_json, update_time
+                   consented_at, basic_info_json, update_time,
+                   experiment_version, question_version, model
             FROM participants WHERE id = ?
             """,
             (participant_id,),

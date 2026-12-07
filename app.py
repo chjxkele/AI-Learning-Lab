@@ -1,8 +1,8 @@
 """AI Learning Lab 主应用（Streamlit）。
 
-V0.4 实验流程：
-    知情同意 → 基础信息 → 前测(4min) → 学习任务(10min) → 独立后测(7min)
-    → 实验反馈 → 实验结束。
+V0.5 预实验流程：
+    知情同意 → 基础信息 → 前测(4min/4题) → 学习任务(10min/5题)
+    → 独立后测(7min/6题) → 实验反馈(6题) → 实验结束。
 
 异步实验、参与者独立计时；计时以服务器时间为准，刷新/退出不会重置；
 支持恢复凭证与答题草稿恢复。
@@ -261,7 +261,7 @@ if pid:
             age = st.selectbox("年龄范围", ["18岁以下", "18-25岁", "26-35岁", "36-45岁", "46岁以上"])
             education = st.selectbox("最高学历", ["高中及以下", "大专", "本科", "硕士", "博士及以上"])
             used_ai = st.selectbox("是否使用过 AI 学习工具", ["是", "否"])
-            familiarity = st.slider("对本实验主题（碳排放核算）的熟悉程度", 1, 5, 3)
+            familiarity = st.slider("对本实验主题（生态资源转换）的熟悉程度", 1, 5, 3)
             submitted = st.form_submit_button("提交并进入前测", type="primary", use_container_width=True)
 
         if submitted:
@@ -278,8 +278,37 @@ if pid:
 
     # ---- 1 前测 ----
     elif stage == exp.STAGE_PRETEST:
-        st.info("请独立完成本阶段题目。")
-        timed_stage_page(pid, stage, "前测（4 分钟）")
+        st.info("请独立完成本阶段题目，不得使用 AI 或其他辅助工具。")
+
+        try:
+            exp.start_stage(pid, stage, exp.time_limit_for_stage(stage))
+        except ValueError:
+            st.error("阶段状态异常，请刷新页面。")
+            st.stop()
+
+        remaining = exp.get_remaining_seconds(pid, stage)
+        if remaining is not None and remaining <= 0:
+            exp.finalize_timeout(
+                pid, stage,
+                exp.questions_for_stage(stage),
+                exp.time_limit_for_stage(stage),
+            )
+            st.rerun()
+
+        record = exp.get_stage_record(pid, stage)
+
+        st.subheader("前测（4 分钟）")
+        render_countdown(record["deadline_at"])
+
+        st.divider()
+        st.markdown("### 前测材料")
+        st.info(exp.get_pretest_material())
+        st.divider()
+
+        questions = exp.questions_for_stage(stage)
+        answers, all_answered, missing = render_question_form(pid, stage, questions)
+        render_submit_controls(pid, stage, questions, answers,
+                               all_answered, missing, "提交本阶段作答")
 
     # ---- 2 学习任务 ----
     elif stage == exp.STAGE_LEARNING:
@@ -356,25 +385,46 @@ if pid:
 
     # ---- 3 独立后测 ----
     elif stage == exp.STAGE_POSTTEST:
-        st.info("请独立完成本阶段题目，本阶段不提供 AI 帮助。")
+        st.info("请独立完成本阶段题目，不得查看学习材料、使用模拟器、平台内或外部 AI 及其他辅助工具。")
         timed_stage_page(pid, stage, "独立后测（7 分钟）")
 
     # ---- 4 实验反馈 ----
     elif stage == exp.STAGE_FEEDBACK:
-        st.markdown("感谢完成实验！请填写以下反馈（可选）。")
+        st.markdown("感谢完成实验！请填写以下反馈（不计分）。")
 
         with st.form("feedback_form"):
-            difficulty = st.slider("任务难度评价（1=很简单，5=很难）", 1, 5, 3)
-            experience = st.slider("整体学习体验（1=很差，5=很好）", 1, 5, 3)
-            willing = st.radio("是否愿意再次参与类似实验", ["是", "否"], index=None)
-            comment = st.text_area("其他意见或建议（选填）", height=120)
+            difficulty = st.slider(
+                "1. 你认为本次学习任务的难度如何？（1=非常简单，5=非常困难）",
+                1, 5, 3,
+            )
+            mastery = st.slider(
+                "2. 你认为自己掌握实验规则的程度如何？（1=完全没有掌握，5=完全掌握）",
+                1, 5, 3,
+            )
+            confidence = st.slider(
+                "3. 你对自己独立完成测试的信心如何？（1=没有信心，5=非常有信心）",
+                1, 5, 3,
+            )
+            external_tools = st.radio(
+                "4. 是否使用了实验平台规定之外的 AI、资料或其他辅助工具？",
+                ["没有", "有", "不确定或不愿回答"],
+                index=None,
+            )
+            interrupted = st.radio(
+                "5. 实验过程中是否受到外界干扰或中途离开？",
+                ["没有", "有"],
+                index=None,
+            )
+            comment = st.text_area("6. 对实验过程有什么建议？（选填）", height=120)
             submitted = st.form_submit_button("提交反馈并结束实验", type="primary", use_container_width=True)
 
         if submitted:
             feedback = {
                 "difficulty": difficulty,
-                "experience": experience,
-                "willing": willing,
+                "mastery": mastery,
+                "confidence": confidence,
+                "external_tools": external_tools,
+                "interrupted": interrupted,
                 "comment": comment,
             }
             if exp.submit_feedback(pid, feedback):
@@ -399,7 +449,7 @@ else:
     st.write("您可以自行选择时间参与实验，进度将通过恢复凭证保存。")
 
     col1, col2, col3 = st.columns(3)
-    col1.metric("实验时长", "约 23 分钟")
+    col1.metric("实验时长", "约 25 分钟")
     col2.metric("开放周期", "7 天")
     col3.metric("参与方式", "匿名")
 

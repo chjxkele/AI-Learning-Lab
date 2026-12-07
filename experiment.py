@@ -2,9 +2,9 @@
 
 阶段约定（与 database.participants.stage 对齐）：
     0 基础信息
-    1 前测     (计时 240s)
-    2 学习任务 (计时 600s，B/C 组允许 AI)
-    3 独立后测 (计时 420s)
+    1 前测     (计时 240s，40 分，4 题)
+    2 学习任务 (计时 600s，50 分，5 题，B/C 组允许 AI)
+    3 独立后测 (计时 420s，60 分，6 题，后 3 题为迁移题)
     4 实验反馈
     5 实验结束
 
@@ -12,11 +12,13 @@
 """
 
 import json
+import os
 from functools import lru_cache
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
 from database import get_conn
+from config import EXPERIMENT_VERSION
 
 QUESTION_PATH = Path(__file__).parent / "questions.json"
 
@@ -63,8 +65,26 @@ def get_material() -> str:
     return load_questions().get("material", "")
 
 
+def get_pretest_material() -> str:
+    """前测可见材料（X/Y/Z 规则）。仅前测展示，不发送给 DeepSeek。"""
+    return load_questions().get("pretest_material", "")
+
+
 def get_time_limits() -> dict:
     return load_questions().get("time_limits", {})
+
+
+def get_question_version() -> str:
+    return str(load_questions().get("version", ""))
+
+
+def get_experiment_version() -> str:
+    return EXPERIMENT_VERSION
+
+
+def get_model_name() -> str:
+    """当前配置的 DeepSeek 模型名（仅记录，不修改 .env）。"""
+    return os.getenv("DEEPSEEK_MODEL") or "deepseek-chat"
 
 
 def questions_for_stage(stage: int) -> list:
@@ -144,6 +164,21 @@ def init_experiment() -> None:
                 answers_json TEXT NOT NULL,
                 submitted_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS question_responses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                participant_id TEXT NOT NULL,
+                stage INTEGER NOT NULL,
+                question_id TEXT NOT NULL,
+                question TEXT,
+                answer TEXT,
+                expected TEXT,
+                points REAL,
+                score REAL,
+                is_transfer INTEGER DEFAULT 0,
+                recorded_at TEXT NOT NULL,
+                UNIQUE (participant_id, stage, question_id)
+            );
             """
         )
 
@@ -161,6 +196,14 @@ def init_experiment() -> None:
             conn.execute(
                 "ALTER TABLE stage_records ADD COLUMN timed_out INTEGER DEFAULT 0"
             )
+        if "transfer_score" not in cols:
+            conn.execute("ALTER TABLE stage_records ADD COLUMN transfer_score REAL")
+        if "raw_score" not in cols:
+            conn.execute("ALTER TABLE stage_records ADD COLUMN raw_score REAL")
+        if "missing_count" not in cols:
+            conn.execute("ALTER TABLE stage_records ADD COLUMN missing_count INTEGER")
+        if "gap_seconds" not in cols:
+            conn.execute("ALTER TABLE stage_records ADD COLUMN gap_seconds REAL")
 
 
 # ---------------------------------------------------------------- 事件记录
@@ -206,13 +249,34 @@ def start_stage(participant_id: str, stage: int,
             else None
         )
 
+        # 上一阶段提交到本阶段开始的间隔（例如学习结束→后测开始）
+        gap_seconds = None
+        if stage > 0:
+            prev = conn.execute(
+                "SELECT submitted_at FROM stage_records "
+                "WHERE participant_id = ? AND stage = ?",
+                (participant_id, stage - 1),
+            ).fetchone()
+            if prev and prev["submitted_at"]:
+                gap_seconds = max(
+                    0.0, (started - _parse_dt(prev["submitted_at"])).total_seconds()
+                )
+
         conn.execute(
             """
             INSERT OR IGNORE INTO stage_records
-            (participant_id, stage, started_at, deadline_at, time_limit_seconds)
-            VALUES (?, ?, ?, ?, ?)
+            (participant_id, stage, started_at, deadline_at,
+             time_limit_seconds, gap_seconds)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (participant_id, stage, started.isoformat(), deadline, time_limit),
+            (
+                participant_id,
+                stage,
+                started.isoformat(),
+                deadline,
+                time_limit,
+                gap_seconds,
+            ),
         )
 
         # 若记录已存在但缺少 deadline（历史数据），补写
@@ -220,10 +284,11 @@ def start_stage(participant_id: str, stage: int,
             """
             UPDATE stage_records
             SET deadline_at = COALESCE(deadline_at, ?),
-                time_limit_seconds = COALESCE(time_limit_seconds, ?)
+                time_limit_seconds = COALESCE(time_limit_seconds, ?),
+                gap_seconds = COALESCE(gap_seconds, ?)
             WHERE participant_id = ? AND stage = ?
             """,
-            (deadline, time_limit, participant_id, stage),
+            (deadline, time_limit, gap_seconds, participant_id, stage),
         )
 
         _record_event(conn, participant_id, stage, "start")
@@ -372,6 +437,62 @@ def calculate_score(questions: list, answers: dict) -> float:
     )
 
 
+def transfer_questions(questions: list) -> list:
+    """返回标记为迁移题（transfer）的题目。"""
+    return [q for q in questions if q.get("transfer")]
+
+
+def calculate_transfer_score(questions: list, answers: dict) -> float:
+    """迁移题得分（T04–T06，仅后测存在）。"""
+    return round(
+        sum(score_question(q, answers.get(q["id"], ""))
+            for q in transfer_questions(questions)),
+        4,
+    )
+
+
+def _count_missing(questions: list, answers: dict) -> int:
+    """未作答（空值）的题目数，用于缺失数据标记。"""
+    n = 0
+    for q in questions:
+        val = answers.get(q["id"], "")
+        if val is None or str(val).strip() == "":
+            n += 1
+    return n
+
+
+def _record_question_responses(conn, participant_id: str, stage: int,
+                               questions: list, answers: dict) -> None:
+    """逐题保存原始作答与客观得分（服务端评分，原始分值始终保留）。"""
+    recorded_at = utc_now().isoformat()
+    for q in questions:
+        qid = q["id"]
+        raw = answers.get(qid, "")
+        if raw is None:
+            raw = ""
+        awarded = score_question(q, raw)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO question_responses
+            (participant_id, stage, question_id, question, answer,
+             expected, points, score, is_transfer, recorded_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                participant_id,
+                stage,
+                qid,
+                q.get("question", ""),
+                str(raw),
+                str(q.get("answer", "")),
+                float(q.get("points", 0)),
+                awarded,
+                1 if q.get("transfer") else 0,
+                recorded_at,
+            ),
+        )
+
+
 # ---------------------------------------------------------------- 提交 / 超时
 
 def _open_stage_record(conn, participant_id: str, stage: int):
@@ -434,10 +555,13 @@ def submit_stage(participant_id: str, stage: int, answers: dict,
             time_limit is not None and duration > time_limit
         )
 
-        score = calculate_score(questions, answers)
-        if timed_out:
-            # 超时作答保留原始记录，但不计入正常得分
-            score = None
+        raw_score = calculate_score(questions, answers)
+        transfer_score = calculate_transfer_score(questions, answers)
+        missing_count = _count_missing(questions, answers)
+        # 超时作答保留原始记录与原始分值，但 score 置空表示不计入正常得分
+        score = None if timed_out else raw_score
+
+        _record_question_responses(conn, participant_id, stage, questions, answers)
 
         conn.execute(
             """
@@ -446,7 +570,10 @@ def submit_stage(participant_id: str, stage: int, answers: dict,
                 duration_seconds = ?,
                 answers_json = ?,
                 score = ?,
-                timed_out = ?
+                timed_out = ?,
+                raw_score = ?,
+                transfer_score = ?,
+                missing_count = ?
             WHERE participant_id = ? AND stage = ?
             """,
             (
@@ -455,6 +582,9 @@ def submit_stage(participant_id: str, stage: int, answers: dict,
                 json.dumps(answers, ensure_ascii=False),
                 score,
                 timed_out,
+                raw_score,
+                transfer_score,
+                missing_count,
                 participant_id,
                 stage,
             ),
@@ -495,6 +625,12 @@ def finalize_timeout(participant_id: str, stage: int,
             else (utc_now() - _parse_dt(record["started_at"])).total_seconds()
         )
 
+        raw_score = calculate_score(questions, draft)
+        transfer_score = calculate_transfer_score(questions, draft)
+        missing_count = _count_missing(questions, draft)
+
+        _record_question_responses(conn, participant_id, stage, questions, draft)
+
         conn.execute(
             """
             UPDATE stage_records
@@ -502,13 +638,19 @@ def finalize_timeout(participant_id: str, stage: int,
                 duration_seconds = ?,
                 answers_json = ?,
                 score = NULL,
-                timed_out = 1
+                timed_out = 1,
+                raw_score = ?,
+                transfer_score = ?,
+                missing_count = ?
             WHERE participant_id = ? AND stage = ?
             """,
             (
                 submitted_at,
                 duration,
                 json.dumps(draft, ensure_ascii=False),
+                raw_score,
+                transfer_score,
+                missing_count,
                 participant_id,
                 stage,
             ),
@@ -661,3 +803,60 @@ def log_ai_error(participant_id: str, stage: int, question: str,
             """,
             (participant_id, stage, "[AI调用失败]", error, ts),
         )
+
+
+# ---------------------------------------------------------------- 数据查询（导出用）
+
+def get_ai_total_wait_seconds(participant_id: str) -> float:
+    """AI 累计等待时间（所有成功调用 response_time 之和，秒）。"""
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT COALESCE(SUM(response_time), 0) AS s
+            FROM ai_messages
+            WHERE participant_id = ? AND role = 'assistant'
+            """,
+            (participant_id,),
+        ).fetchone()
+        return round(float(row["s"]), 3)
+
+
+def get_question_responses(participant_id: str | None = None) -> list[dict]:
+    """逐题作答记录。不传 participant_id 时返回全部。"""
+    with get_conn() as conn:
+        if participant_id:
+            rows = conn.execute(
+                """
+                SELECT * FROM question_responses
+                WHERE participant_id = ?
+                ORDER BY stage ASC, question_id ASC
+                """,
+                (participant_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM question_responses
+                ORDER BY participant_id ASC, stage ASC, question_id ASC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_stage_records(participant_id: str | None = None) -> list[dict]:
+    """阶段作答记录（含迁移题成绩、原始分值、缺失标记、阶段间隔）。"""
+    with get_conn() as conn:
+        if participant_id:
+            rows = conn.execute(
+                """
+                SELECT * FROM stage_records
+                WHERE participant_id = ?
+                ORDER BY stage ASC
+                """,
+                (participant_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM stage_records ORDER BY participant_id ASC, stage ASC"
+            ).fetchall()
+        return [dict(r) for r in rows]
